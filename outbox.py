@@ -80,9 +80,9 @@ class Outbox:
         raise RuntimeError("群通知队列或去重记录已满，未接收新事件")
 
     async def maintain(self) -> None:
-        now = int(time.time())
-        await self.db.execute("UPDATE outbox SET state='skipped' WHERE state='queued' AND timestamp < ?", (now - MAX_AGE,))
-        await self.db.execute("DELETE FROM outbox WHERE created < ?", (now - RETENTION,))
+        await self.db.execute("""
+            DELETE FROM outbox WHERE created < ? AND state IN ('sent','rejected','not_sent','skipped')
+        """, (int(time.time()) - RETENTION,))
 
     async def platforms(self) -> set[str]:
         return {r[0] for r in await self.db.execute_fetchall(

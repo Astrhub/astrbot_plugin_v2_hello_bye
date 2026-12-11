@@ -74,6 +74,9 @@ class Delivery:
         op = job["op"]
         if job["state"] == "in_flight":
             outcome = await self._status(ref, op)
+        elif job["timestamp"] < time.time() - MAX_AGE:
+            await self.outbox.transition(op, "queued", "skipped")
+            return
         else:
             message = Message(**json.loads(job["snapshot"]))
             names = Template(message.template).get_identifiers()

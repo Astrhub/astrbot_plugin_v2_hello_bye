@@ -1,5 +1,12 @@
 {
   "enabled": {"type": "bool", "description": "启用群迎新送别", "default": false},
+  "group_list_mode": {
+    "type": "string", "description": "群名单模式", "options": ["whitelist", "blacklist"], "default": "whitelist"
+  },
+  "group_umos": {
+    "type": "list", "items": {"type": "string"}, "_special": "umo", "default": [],
+    "description": "选择群会话", "hint": "空列表不启用过滤。非空白名单仅允许匹配群；黑名单仅排除匹配群。"
+  },
   "rules": {
     "type": "template_list",
     "description": "按平台实例和群 OpenID 匹配",
