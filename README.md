@@ -1,14 +1,38 @@
-# astrbot-plugin-helloworld
+# QQ 群迎新送别
 
-AstrBot 插件模板 / A template plugin for AstrBot plugin feature
+在指定 QQ 群发送入群欢迎或退群告别。无需成员先发消息，也不需要为本插件配置 AppSecret 或新建连接。
 
-> [!NOTE]
-> This repo is just a template of [AstrBot](https://github.com/AstrBotDevs/AstrBot) Plugin.
-> 
-> [AstrBot](https://github.com/AstrBotDevs/AstrBot) is an agentic assistant for both personal and group conversations. It can be deployed across dozens of mainstream instant messaging platforms, including QQ, Telegram, Feishu, DingTalk, Slack, LINE, Discord, Matrix, etc. In addition, it provides a reliable and extensible conversational AI infrastructure for individuals, developers, and teams. Whether you need a personal AI companion, an intelligent customer support agent, an automation assistant, or an enterprise knowledge base, AstrBot enables you to quickly build AI applications directly within your existing messaging workflows.
+## 安装与配置
 
-# Supports
+1. 使用 AstrBot `>=4.30.4,<5`，先安装并启用 [QQ 官方 V2 适配器](https://github.com/Astrhub/astrbot_plugin_qq_official_v2adapter) `>=1,<2`，再安装本插件。支持 `qq_official_v2` 和 `qq_official_v2_webhook`。
+2. 在适配器的平台配置中为现有 Intents 加上 `GROUP_MEMBER_EVENT`（`1 << 24`）。当前默认值 `1174409216` 加入后是 `1191186432`；自定义掩码请保留其他位。保存并重载该平台。若用 Webhook，还需在 QQ 开放平台订阅群成员加入、退出事件。
+3. 在插件配置中添加群规则，填写**平台实例 ID**（不是平台类型或 AppID）和该机器人看到的**群 OpenID**。每个组合只能配置一次；欢迎和告别可以分别设置开关、格式和模板。打开总开关 `enabled` 并保存重载，默认关闭。
 
-- [AstrBot Repo](https://github.com/AstrBotDevs/AstrBot)
-- [AstrBot Plugin Development Docs (Chinese)](https://docs.astrbot.app/dev/star/plugin-new.html)
-- [AstrBot Plugin Development Docs (English)](https://docs.astrbot.app/en/dev/star/plugin-new.html)
+消息使用群主动发送权限，不借用聊天或管理事件的回复额度。按 QQ 群消息接口文档，认证机器人每分钟 60 条，未认证每分钟 30 条；同一群每分钟 20 条、每天 1000 条。实际权限和频控以 QQ 返回为准。
+
+## 模板
+
+| 写法 | 含义 |
+| --- | --- |
+| `$at` | 仅入群 Markdown：提及当前事件的成员。不能手写提及标签，退群不提及。 |
+| `$nickname` | 入群优先用缓存并按需查资料，退群只读缓存。不可用时分别显示“新成员”“一位成员”。 |
+| `$group_name` | 群名，缓存 5 分钟；查不到时使用“本群”。 |
+| `$member_openid`、`$group_openid` | 本次事件的成员、群 OpenID。 |
+| `$$` | 字面美元符。可用 `${nickname}` 分隔变量和后续英文。 |
+
+入群 Markdown 示例：
+
+```markdown
+欢迎 $at 加入 **$group_name**！
+![群指南 #640px #320px](https://example.com/welcome.png)
+```
+
+退群文本示例：`$nickname 离开了$group_name。` 动态字段会转义，字段中的换行会合并；模板自己的换行会保留。未知或残缺变量会使规则加载失败。渲染后为空、超过 4096 字符或 16 KiB 的消息会跳过，不截断。
+
+图文在同一条 Markdown 中发送。图片使用固定的公网 HTTP(S) 内联图片地址，或本机器人已有且有效的 `qqbot-media://image/v1/<token>`；不支持本地文件、Base64 或动态图片地址。本插件不下载、探测或上传图片。`strict_images` 开启时，QQ 转存图片失败就不发整条消息；关闭时由 QQ 决定展示效果。
+
+## 队列与恢复
+
+匹配的通知先写入插件数据目录的 `outbox.sqlite3`，再按入队时的规则发送。总开关关闭时暂停处理。相同 AppID、环境和事件 ID 只入队一次；超过 10 分钟的待发通知记为 `skipped`。队列最多保留 512 条待处理、8192 条总记录，记录保留 24 小时。容量已满时拒收新通知并记录错误，不挤掉待发消息。
+
+平台换代后会重新订阅；换代前排队的消息和适配器恢复交付的通知，都要等当前代次的实时成员事件确认 AppID 和环境后才会处理。没有事件 ID 的通知不参与发送。崩溃时处于 `in_flight` 的操作只用原 `operation_id` 查询 `send_status`。`unknown`、超时和 5xx 不重放，QQ 明确拒绝也不改格式补发。适配器允许交付尚未处理的恢复事件，但不会回放订阅中断期间的全部历史。

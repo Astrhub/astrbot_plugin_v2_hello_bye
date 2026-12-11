@@ -1,29 +1,209 @@
-from astrbot.api import logger
-from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.star import Context, Star
+import asyncio
+import secrets
+from contextlib import suppress
+from dataclasses import dataclass
 
-from .i18n import t
+from astrbot.api import AstrBotConfig, logger
+from astrbot.api.star import (
+    Context,
+    ServiceRequirement,
+    Star,
+    StarTools,
+    requires_services,
+)
+
+from .delivery import Delivery
+from .outbox import Notice, Outbox
+from .rules import JOIN, LEAVE, identifier, load_rules
+from .service_protocol import MemberNotices
+
+NAME = "astrbot_plugin_v2_hello_bye"
+PROVIDER = "astrhub/astrbot_plugin_qq_official_v2adapter"
+INTERVAL = 5
 
 
-class MyPlugin(Star):
-    def __init__(self, context: Context):
+@dataclass
+class Subscription:
+    generation: str
+    subscription_id: str
+    gaps: int
+    bot: tuple[str, str] | None = None
+
+
+@requires_services([
+    ServiceRequirement("native", PROVIDER, "qq-native"),
+    ServiceRequirement("events", PROVIDER, "qq-events"),
+])
+class HelloBye(Star):
+    def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
+        self.rules = load_rules(config)
+        self.enabled = config["enabled"]
+        self._closed = False
+        self._challenge: str | None = None
+        self._token: str | None = None
+        self._subs: dict[str, Subscription] = {}
+        self._tasks: list[asyncio.Task] = []
+        self._wake = asyncio.Event()
+        self._lifecycle = asyncio.Lock()
+        self._admission = asyncio.Lock()
+        self._outbox: Outbox | None = None
 
-    async def initialize(self):
-        """Run optional setup after AstrBot creates this plugin."""
+    async def initialize(self) -> None:
+        if self.enabled:
+            self.context.service.provide((MemberNotices, self))
+            self.context.service.attach(self)
 
-    @filter.command("helloworld")
-    async def helloworld(self, event: AstrMessageEvent):
-        """Greet the sender and echo their message."""
-        locale = await self.context.get_locale(event.unified_msg_origin)
-        message = t(
-            "greeting",
-            locale=locale,
-            user_name=event.get_sender_name(),
-            message=event.message_str,
-        )
-        logger.info("Received message chain: %s", event.get_messages())
-        yield event.plain_result(message)
+    async def on_services_ready(self) -> None:
+        async with self._lifecycle:
+            if self._closed or self._tasks:
+                return
+            directory = await asyncio.to_thread(StarTools.get_data_dir, NAME)
+            self._outbox = await Outbox.open(directory / "outbox.sqlite3")
+            delivery = Delivery(self.native, self._outbox)
+            self._tasks = [
+                asyncio.create_task(self._watch(), name="hello-bye-subscriptions"),
+                asyncio.create_task(self._send(delivery), name="hello-bye-outbox"),
+            ]
 
-    async def terminate(self):
-        """Run optional cleanup when AstrBot unloads or disables this plugin."""
+    async def accept_binding(self, challenge: str, token: str) -> bool:
+        if not self._challenge or challenge != self._challenge or not identifier(token):
+            return False
+        self._challenge, self._token = None, token
+        return True
+
+    async def _bind(self) -> None:
+        self._challenge = secrets.token_urlsafe(32)
+        try:
+            if await self.events.bind(f"astrhub/{NAME}", "member-notices", self._challenge) and self._token:
+                return
+            raise RuntimeError("QQ 事件服务未确认绑定")
+        except BaseException:
+            self._token = None
+            raise
+        finally:
+            self._challenge = None
+
+    async def _watch(self) -> None:
+        while True:
+            try:
+                if not self._token:
+                    await self._bind()
+                await self._outbox.maintain()
+                wanted = {p for p, _, _ in self.rules} | await self._outbox.platforms()
+                live = {r["platform_id"]: r for r in await self.native.list_instances()}
+                for p, sub in list(self._subs.items()):
+                    if live.get(p, {}).get("generation") != sub.generation:
+                        del self._subs[p]
+                for p in live.keys() & (wanted | self._subs.keys()):
+                    try:
+                        await self._subscribe(live[p], p in wanted)
+                    except Exception as exc:
+                        logger.warning("群通知订阅更新失败（%s），稍后重试", type(exc).__name__)
+                self._wake.set()
+            except Exception as exc:
+                logger.error("群通知无法同步平台或队列（%s），稍后重试", type(exc).__name__)
+            await asyncio.sleep(INTERVAL)
+
+    async def _subscribe(self, ref: dict, wanted: bool) -> None:
+        p = ref["platform_id"]
+        owned = {**ref, "owner_token": self._token}
+        sub = self._subs.get(p)
+        gaps = (await self.events.diagnostics(owned))["gaps"]
+        if sub and wanted and sub.gaps == gaps:
+            return
+        if sub:
+            await self.events.unsubscribe(owned, sub.subscription_id)
+            del self._subs[p]
+            if wanted:
+                logger.warning("QQ 事件队列出现缺口，正在重新订阅；缺失通知不会回放")
+        if wanted:
+            sid = await self.events.subscribe(owned, [JOIN, LEAVE], include_recovered=True)
+            self._subs[p] = Subscription(ref["generation"], sid, gaps, sub.bot if sub else None)
+
+    async def on_event(self, notice: dict) -> None:
+        ref = notice.get("ref") if isinstance(notice, dict) else None
+        if not self._token or not isinstance(ref, dict) or self._token != ref.get("owner_token"):
+            return
+        platform = ref.get("platform_id")
+        sub = self._subs.get(platform)
+        if not sub or sub.generation != ref.get("generation") or sub.subscription_id != notice.get("subscription_id"):
+            return
+        payload, ctx = notice["payload"], notice["context"]
+        event, event_id, data = payload.get("t"), payload.get("id"), payload.get("d")
+        generation, appid, env = ctx.get("generation"), ctx.get("appid"), ctx.get("environment")
+        if (
+            notice.get("schema_valid") is not True
+            or event not in (JOIN, LEAVE)
+            or not isinstance(data, dict)
+            or ctx.get("platform_id") != platform
+            or not all(map(identifier, (generation, appid, env, event_id)))
+            or notice.get("key") != [appid, env, event_id]
+        ):
+            return
+        group, member, timestamp = data.get("group_openid"), data.get("member_openid"), data.get("timestamp")
+        if not identifier(group) or not identifier(member) or type(timestamp) is not int or not 0 <= timestamp < 2**63:
+            return
+        if ctx.get("recovered") is True:
+            # Recovered context may use the current generation when the inbox has no original generation.
+            generation = ""
+        elif ctx.get("recovered") is False and generation == sub.generation:
+            sub.bot = (appid, env)
+            self._wake.set()
+        else:
+            return
+        message = self.rules.get((platform, group, event))
+        if message:
+            n = Notice(platform, generation, appid, env, event_id, event, group, member, timestamp)
+            async with self._admission:
+                if self._outbox is None or self._subs.get(platform) is not sub:
+                    return
+                try:
+                    state = await self._outbox.enqueue(n, message)
+                except Exception as exc:
+                    logger.error("群通知 %s 未能入库（%s）", n.operation_id, type(exc).__name__)
+                    raise
+            if state == "skipped":
+                logger.info("群通知 %s 超出发送时间窗口，已跳过", n.operation_id)
+            self._wake.set()
+
+    async def _send(self, delivery: Delivery) -> None:
+        while True:
+            await self._wake.wait()
+            self._wake.clear()
+            for p, sub in list(self._subs.items()):
+                try:
+                    job = await self._outbox.next_job(p, sub.generation, sub.bot)
+                    if job and self._subs.get(p) is sub:
+                        ref = {"platform_id": p, "generation": sub.generation, "owner_token": self._token}
+                        await delivery.process(ref, job)
+                        self._wake.set()
+                except Exception as exc:
+                    logger.error("群通知队列处理失败（%s），保留记录", type(exc).__name__)
+
+    async def on_services_lost(self) -> None:
+        async with self._lifecycle:
+            token, self._token, self._challenge = self._token, None, None
+            for task in self._tasks:
+                task.cancel()
+            for task in self._tasks:
+                with suppress(asyncio.CancelledError):
+                    await task
+            self._tasks.clear()
+            events = getattr(self, "events", None)
+            for p, sub in self._subs.items():
+                if events and token:
+                    ref = {"platform_id": p, "generation": sub.generation, "owner_token": token}
+                    try:
+                        await events.unsubscribe(ref, sub.subscription_id)
+                    except Exception as exc:
+                        logger.warning("群通知订阅未能主动关闭（%s）", type(exc).__name__)
+            self._subs.clear()
+            async with self._admission:
+                if self._outbox is not None:
+                    await self._outbox.close()
+                    self._outbox = None
+
+    async def terminate(self) -> None:
+        self._closed = True
+        await self.on_services_lost()

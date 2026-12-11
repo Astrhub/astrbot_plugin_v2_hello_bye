@@ -1,0 +1,104 @@
+import hashlib
+import json
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from sqlite3 import Row
+
+import aiosqlite
+
+from .rules import Message
+
+MAX_AGE = 600
+RETENTION = 86400
+MAX_PENDING = 512
+MAX_ROWS = 8192
+
+
+@dataclass(frozen=True)
+class Notice:
+    platform: str
+    generation: str
+    appid: str
+    environment: str
+    event_id: str
+    event: str
+    group_id: str
+    member: str
+    timestamp: int
+
+    @property
+    def operation_id(self) -> str:
+        key = json.dumps([self.appid, self.environment, self.event_id], separators=(",", ":"))
+        return "hello-bye-" + hashlib.sha256(key.encode()).hexdigest()
+
+
+class Outbox:
+    def __init__(self, db: aiosqlite.Connection) -> None:
+        self.db = db
+
+    @classmethod
+    async def open(cls, path: Path) -> "Outbox":
+        db = await aiosqlite.connect(path, isolation_level=None)
+        db.row_factory = Row
+        try:
+            await db.executescript("""
+                PRAGMA max_page_count=16384;
+                PRAGMA synchronous=FULL;
+                CREATE TABLE IF NOT EXISTS outbox (
+                    op TEXT PRIMARY KEY, platform TEXT NOT NULL, generation TEXT NOT NULL,
+                    appid TEXT NOT NULL, environment TEXT NOT NULL, event TEXT NOT NULL,
+                    group_id TEXT NOT NULL, member TEXT NOT NULL, timestamp INTEGER NOT NULL,
+                    snapshot TEXT NOT NULL, state TEXT NOT NULL, created INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS work ON outbox(state, platform);
+            """)
+        except BaseException:
+            await db.close()
+            raise
+        return cls(db)
+
+    async def close(self) -> None:
+        await self.db.close()
+
+    async def enqueue(self, n: Notice, message: Message) -> str:
+        now = int(time.time())
+        state = "queued" if now - MAX_AGE <= n.timestamp <= now + 60 else "skipped"
+        # Both capacity checks and the unique key apply to the same atomic insert.
+        rows = await self.db.execute_fetchall("""
+            INSERT INTO outbox SELECT ?,?,?,?,?,?,?,?,?,?,?,?
+            WHERE (SELECT count(*) FROM outbox) < ?
+              AND (? = 'skipped' OR (SELECT count(*) FROM outbox WHERE state IN ('queued','in_flight')) < ?)
+            ON CONFLICT(op) DO NOTHING RETURNING state
+        """, (n.operation_id, n.platform, n.generation, n.appid, n.environment, n.event,
+              n.group_id, n.member, n.timestamp, json.dumps(asdict(message), ensure_ascii=False),
+              state, now, MAX_ROWS, state, MAX_PENDING))
+        if rows:
+            return state
+        if await self.db.execute_fetchall("SELECT 1 FROM outbox WHERE op=?", (n.operation_id,)):
+            return "duplicate"
+        raise RuntimeError("群通知队列或去重记录已满，未接收新事件")
+
+    async def maintain(self) -> None:
+        now = int(time.time())
+        await self.db.execute("UPDATE outbox SET state='skipped' WHERE state='queued' AND timestamp < ?", (now - MAX_AGE,))
+        await self.db.execute("DELETE FROM outbox WHERE created < ?", (now - RETENTION,))
+
+    async def platforms(self) -> set[str]:
+        return {r[0] for r in await self.db.execute_fetchall(
+            "SELECT DISTINCT platform FROM outbox WHERE state IN ('queued','in_flight')"
+        )}
+
+    async def next_job(self, platform: str, generation: str, bot: tuple[str, str] | None) -> Row | None:
+        # A queued event's original generation is itself evidence when the live reference still matches it.
+        appid, env = bot or (None, None)
+        rows = await self.db.execute_fetchall("""
+            SELECT * FROM outbox WHERE platform=? AND state IN ('in_flight','queued')
+            AND ((? IS NULL AND generation=?) OR (appid=? AND environment=?))
+            ORDER BY rowid LIMIT 1
+        """, (platform, appid, generation, appid, env))
+        return rows[0] if rows else None
+
+    async def transition(self, op: str, previous: str, state: str) -> bool:
+        async with self.db.execute("UPDATE outbox SET state=? WHERE op=? AND state=?", (state, op, previous)) as cursor:
+            return cursor.rowcount == 1
