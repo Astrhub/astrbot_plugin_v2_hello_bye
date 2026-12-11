@@ -45,8 +45,10 @@ class Message:
     strict_images: bool
 
     def validate(self, event: str) -> None:
-        if self.format not in ("text", "markdown") or not isinstance(self.template, str):
-            raise ValueError("消息格式或模板类型无效")
+        if self.format not in ("text", "markdown"):
+            raise ValueError("消息格式必须是 text 或 markdown")
+        if not isinstance(self.template, str):
+            raise ValueError("消息模板必须是字符串")
         if len(self.template) > 32768 or any(not c.isprintable() and c not in "\n\r\t" for c in self.template):
             raise ValueError("模板过长或含控制字符")
         template = Template(self.template)
@@ -210,10 +212,29 @@ class Rules:
         return message
 
 
-def _message(row: dict, prefix: str, event: str, enabled: bool) -> Message | None:
-    message = Message(row.get(prefix + "_format"), row.get(prefix + "_template"), _flag(row, "strict_images"))
-    message.validate(event)
-    return message if _flag(row, prefix + "_enabled") and enabled else None
+def _load_rule(row: object, index: int, enabled: bool) -> GroupRule | None:
+    if not isinstance(row, dict) or row.get("__template_key", "group") != "group":
+        raise ValueError("群规则类型无效")
+    session = group_session(row.get("group_umo"))
+    if session is None:
+        return None
+    strict_images = _flag(row, "strict_images")
+
+    messages: dict[str, Message | None] = {}
+    errors = []
+    for prefix, event, label in (("join", JOIN, "入群"), ("leave", LEAVE, "退群")):
+        try:
+            message = Message(row.get(prefix + "_format"), row.get(prefix + "_template"), strict_images)
+            message.validate(event)
+            messages[event] = message if _flag(row, prefix + "_enabled") and enabled else None
+        except ValueError as exc:
+            errors.append(f"{label}模板：{exc}")
+
+    if errors and not any(messages.values()):
+        raise ValueError("；".join(errors))
+    for error in errors:
+        logger.warning("第 %d 条群规则：已跳过%s", index, error)
+    return GroupRule(session, messages.get(JOIN), messages.get(LEAVE))
 
 
 def load_rules(config: dict) -> Rules:
@@ -224,13 +245,10 @@ def load_rules(config: dict) -> Rules:
     rules: dict[str, list[GroupRule]] = {}
     for i, row in enumerate(rows, 1):
         try:
-            if not isinstance(row, dict) or row.get("__template_key", "group") != "group":
-                raise ValueError("群规则类型无效")
-            session = group_session(row.get("group_umo"))
-            if session is None:
-                continue
-            rule = GroupRule(session, _message(row, "join", JOIN, enabled), _message(row, "leave", LEAVE, enabled))
-            rules.setdefault(session.platform_id, []).append(rule)
+            rule = _load_rule(row, i, enabled)
         except ValueError as exc:
-            raise ValueError(f"第 {i} 条群规则：{exc}") from None
+            logger.warning("第 %d 条群规则：%s，已跳过整条规则", i, exc)
+            continue
+        if rule is not None:
+            rules.setdefault(rule.group_umo.platform_id, []).append(rule)
     return Rules(rules, _load_group_list(config))
