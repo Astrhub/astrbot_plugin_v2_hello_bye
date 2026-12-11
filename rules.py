@@ -4,18 +4,20 @@ from dataclasses import dataclass
 from string import Template
 from urllib.parse import urlsplit
 
+from astrbot.api import logger
 from astrbot.api.platform import MessageSession, MessageType
 
 JOIN = "GROUP_MEMBER_ADD"
 LEAVE = "GROUP_MEMBER_REMOVE"
+ID_LIMIT = 512
 VARIABLES = {"at", "nickname", "group_name", "member_openid", "group_openid"}
 _IMAGE = re.compile(r"!\[[^\[\]\r\n]*\]\(([^\s()<>\\]+)\)")
 _RAW_TAG = re.compile(r"<\s*(?:/?\s*[a-z!@#]|\$)|@everyone\b|\[CQ:at\b", re.I)
 _MD_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+.!|~=-])")
 
 
-def identifier(value: object) -> bool:
-    return isinstance(value, str) and 0 < len(value) <= 512 and value.isprintable() and value == value.strip()
+def identifier(value: object, limit: int = ID_LIMIT) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= limit and value.isprintable() and value == value.strip()
 
 
 def _check_image(url: str) -> None:
@@ -106,7 +108,52 @@ def _flag(config: dict, key: str) -> bool:
     return value
 
 
-def _allowed_groups(config: dict, groups: set[tuple[str, str]]) -> set[tuple[str, str]]:
+def group_session(umo: object) -> MessageSession | None:
+    if not isinstance(umo, str) or len(umo) > 3 * ID_LIMIT + len(":GroupMessage:_"):
+        return None
+    try:
+        session = MessageSession.from_str(umo)
+    except ValueError:
+        return None
+    platform, sid = session.platform_id, session.session_id
+    if session.message_type != MessageType.GROUP_MESSAGE or not identifier(platform) or platform == "*" or "!" in platform:
+        return None
+    if not identifier(sid, 2 * ID_LIMIT + 1) or sid == "*":
+        return None
+    # An overlength session is only possible with a separator within reach of both opaque IDs.
+    if len(sid) > ID_LIMIT and "_" not in sid[len(sid) - ID_LIMIT - 1:ID_LIMIT + 1]:
+        return None
+    return session
+
+
+@dataclass(frozen=True)
+class GroupRule:
+    group_umo: MessageSession
+    join: Message | None
+    leave: Message | None
+
+
+def _listed_session_matches(sid: str, group: str) -> bool:
+    if sid == group:
+        return True
+    member = sid.removesuffix("_" + group)
+    return member != sid and member != "*" and identifier(member)
+
+
+@dataclass(frozen=True)
+class GroupList:
+    mode: str
+    sessions: dict[str, set[str]]
+
+    def allows(self, platform: str, group: str, other_groups: set[str]) -> bool:
+        listed = any(
+            _listed_session_matches(sid, group) and not any(_listed_session_matches(sid, other) for other in other_groups)
+            for sid in self.sessions.get(platform, ())
+        )
+        return listed if self.mode == "whitelist" else not listed
+
+
+def _load_group_list(config: dict) -> GroupList | None:
     mode = config.get("group_list_mode", "whitelist")
     if mode not in ("whitelist", "blacklist"):
         raise ValueError("group_list_mode 必须是 whitelist 或 blacklist")
@@ -114,57 +161,76 @@ def _allowed_groups(config: dict, groups: set[tuple[str, str]]) -> set[tuple[str
     if not isinstance(umos, list) or len(umos) > 256:
         raise ValueError("group_umos 必须是列表，且不超过 256 项")
     if not umos:
-        return groups
+        return None
 
-    listed = set()
+    listed: dict[str, set[str]] = {}
     for i, umo in enumerate(umos, 1):
         if not isinstance(umo, str):
             raise ValueError(f"group_umos 第 {i} 项必须是字符串")
-        if len(umo) > 3 * 512 + len(":GroupMessage:_"):
-            continue
-        try:
-            session = MessageSession.from_str(umo)
-        except ValueError:
-            continue
-        if session.message_type != MessageType.GROUP_MESSAGE:
-            continue
-        sid = session.session_id
-        matches = set()
-        for platform, group in groups:
-            if platform != session.platform_id:
+        session = group_session(umo)
+        if session:
+            listed.setdefault(session.platform_id, set()).add(session.session_id)
+    return GroupList(mode, listed)
+
+
+@dataclass(frozen=True)
+class Rules:
+    by_platform: dict[str, list[GroupRule]]
+    group_list: GroupList | None
+
+    @property
+    def platforms(self) -> set[str]:
+        return {p for p, rows in self.by_platform.items() if any(r.join or r.leave for r in rows)}
+
+    def selections(self, platform: str) -> set[str]:
+        return {str(row.group_umo) for row in self.by_platform.get(platform, ())}
+
+    def message_for(self, platform: str, group: str, event: str, observed: dict[str, str] | None) -> Message | None:
+        if event not in (JOIN, LEAVE) or group == "*":
+            return None
+        message = None
+        other_groups = set()
+        for row in self.by_platform.get(platform, ()):
+            session = row.group_umo
+            # None selects ordinary sessions; an empty index in isolated mode must match nothing.
+            target = session.session_id if observed is None else observed.get(str(session))
+            if target != group:
+                if self.group_list and identifier(target):
+                    other_groups.add(target)
                 continue
-            member = sid.removesuffix("_" + group)
-            if sid == group or (member != sid and member != "*" and identifier(member)):
-                matches.add((platform, group))
-        # V2 joins two opaque IDs with an underscore; ambiguous selections cannot identify a group.
-        if len(matches) == 1:
-            listed.update(matches)
-    return listed if mode == "whitelist" else groups - listed
+            candidate = row.join if event == JOIN else row.leave
+            if candidate is None:
+                continue
+            if message is not None:
+                logger.warning("平台 %s 群 %s 的 %s 事件匹配多条规则，已跳过", platform, group, event)
+                return None
+            message = candidate
+        if message and self.group_list and not self.group_list.allows(platform, group, other_groups):
+            return None
+        return message
 
 
-def load_rules(config: dict) -> dict[tuple[str, str, str], Message]:
+def _message(row: dict, prefix: str, event: str, enabled: bool) -> Message | None:
+    message = Message(row.get(prefix + "_format"), row.get(prefix + "_template"), _flag(row, "strict_images"))
+    message.validate(event)
+    return message if _flag(row, prefix + "_enabled") and enabled else None
+
+
+def load_rules(config: dict) -> Rules:
     enabled = _flag(config, "enabled")
     rows = config.get("rules")
     if not isinstance(rows, list) or len(rows) > 256:
         raise ValueError("群规则必须是列表，且不超过 256 条")
-    rules = {}
-    seen = set()
+    rules: dict[str, list[GroupRule]] = {}
     for i, row in enumerate(rows, 1):
         try:
             if not isinstance(row, dict) or row.get("__template_key", "group") != "group":
                 raise ValueError("群规则类型无效")
-            platform, group = row.get("platform_id"), row.get("group_openid")
-            if not identifier(platform) or not identifier(group) or "*" in (platform, group):
-                raise ValueError("请显式填写平台实例 ID 和群 OpenID")
-            if (platform, group) in seen:
-                raise ValueError("平台和群 OpenID 重复")
-            seen.add((platform, group))
-            for prefix, event in (("join", JOIN), ("leave", LEAVE)):
-                message = Message(row.get(prefix + "_format"), row.get(prefix + "_template"), _flag(row, "strict_images"))
-                message.validate(event)
-                if _flag(row, prefix + "_enabled") and enabled:
-                    rules[platform, group, event] = message
+            session = group_session(row.get("group_umo"))
+            if session is None:
+                continue
+            rule = GroupRule(session, _message(row, "join", JOIN, enabled), _message(row, "leave", LEAVE, enabled))
+            rules.setdefault(session.platform_id, []).append(rule)
         except ValueError as exc:
             raise ValueError(f"第 {i} 条群规则：{exc}") from None
-    allowed = _allowed_groups(config, seen)
-    return {key: message for key, message in rules.items() if key[:2] in allowed}
+    return Rules(rules, _load_group_list(config))

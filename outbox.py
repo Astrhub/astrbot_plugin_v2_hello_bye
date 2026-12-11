@@ -13,6 +13,8 @@ MAX_AGE = 600
 RETENTION = 86400
 MAX_PENDING = 512
 MAX_ROWS = 8192
+SESSION_RETENTION = 30 * 86400
+MAX_SESSIONS = 4096
 
 
 @dataclass(frozen=True)
@@ -52,6 +54,10 @@ class Outbox:
                     snapshot TEXT NOT NULL, state TEXT NOT NULL, created INTEGER NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS work ON outbox(state, platform);
+                CREATE TABLE IF NOT EXISTS session_groups (
+                    platform TEXT NOT NULL, umo TEXT NOT NULL, group_id TEXT, updated INTEGER NOT NULL,
+                    PRIMARY KEY (platform, umo)
+                ) WITHOUT ROWID;
             """)
         except BaseException:
             await db.close()
@@ -60,6 +66,31 @@ class Outbox:
 
     async def close(self) -> None:
         await self.db.close()
+
+    async def observe_group(self, platform: str, umo: str, group: str) -> bool:
+        now = int(time.time())
+        # A live conflict stays NULL even when the next observation agrees with one of its groups.
+        rows = await self.db.execute_fetchall("""
+            INSERT INTO session_groups (platform, umo, group_id, updated)
+            SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM session_groups WHERE platform=? AND umo=?)
+                OR (SELECT count(*) FROM session_groups) < ?
+            ON CONFLICT(platform, umo) DO UPDATE SET
+                group_id = CASE WHEN updated < ? OR group_id = excluded.group_id THEN excluded.group_id END,
+                updated = excluded.updated
+            RETURNING updated
+        """, (platform, umo, group, now, platform, umo, MAX_SESSIONS, now - SESSION_RETENTION))
+        return bool(rows)
+
+    async def observed_groups(self, platform: str, umos: set[str]) -> dict[str, str]:
+        """Return only fresh, unambiguous observations for the selected sessions."""
+        if not umos:
+            return {}
+        slots = ",".join("?" for _ in umos)
+        rows = await self.db.execute_fetchall(f"""
+            SELECT umo, group_id FROM session_groups WHERE platform=? AND updated >= ?
+                AND group_id IS NOT NULL AND umo IN ({slots})
+        """, (platform, int(time.time()) - SESSION_RETENTION, *umos))
+        return dict(rows)
 
     async def enqueue(self, n: Notice, message: Message) -> str:
         now = int(time.time())
@@ -80,9 +111,11 @@ class Outbox:
         raise RuntimeError("群通知队列或去重记录已满，未接收新事件")
 
     async def maintain(self) -> None:
+        now = int(time.time())
+        await self.db.execute("DELETE FROM session_groups WHERE updated < ?", (now - SESSION_RETENTION,))
         await self.db.execute("""
             DELETE FROM outbox WHERE created < ? AND state IN ('sent','rejected','not_sent','skipped')
-        """, (int(time.time()) - RETENTION,))
+        """, (now - RETENTION,))
 
     async def platforms(self) -> set[str]:
         return {r[0] for r in await self.db.execute_fetchall(

@@ -2,8 +2,10 @@ import asyncio
 import secrets
 from contextlib import suppress
 from dataclasses import dataclass
+from sqlite3 import Error as SQLiteError
 
 from astrbot.api import AstrBotConfig, logger
+from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import (
     Context,
     ServiceRequirement,
@@ -14,12 +16,21 @@ from astrbot.api.star import (
 
 from .delivery import Delivery
 from .outbox import Notice, Outbox
-from .rules import JOIN, LEAVE, identifier, load_rules
+from .rules import JOIN, LEAVE, group_session, identifier, load_rules
 from .service_protocol import MemberNotices
 
 NAME = "astrbot_plugin_v2_hello_bye"
 PROVIDER = "astrhub/astrbot_plugin_qq_official_v2adapter"
 INTERVAL = 5
+
+
+class V2GroupChat(filter.CustomFilter):
+    def filter(self, event: AstrMessageEvent, cfg: AstrBotConfig) -> bool:
+        if event.get_platform_name() not in ("qq_official_v2", "qq_official_v2_webhook"):
+            return False
+        # QQ channels also produce host GroupMessage events.
+        raw = event.message_obj.raw_message
+        return isinstance(raw, dict) and raw.get("t") in ("GROUP_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE")
 
 
 @dataclass
@@ -48,6 +59,7 @@ class HelloBye(Star):
         self._lifecycle = asyncio.Lock()
         self._admission = asyncio.Lock()
         self._outbox: Outbox | None = None
+        self._observation_failed = False
 
     async def initialize(self) -> None:
         if self.enabled:
@@ -65,6 +77,23 @@ class HelloBye(Star):
                 asyncio.create_task(self._watch(), name="hello-bye-subscriptions"),
                 asyncio.create_task(self._send(delivery), name="hello-bye-outbox"),
             ]
+
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
+    @filter.custom_filter(V2GroupChat)
+    async def observe_group(self, event: AstrMessageEvent) -> None:
+        umo, platform, group = event.unified_msg_origin, event.session.platform_id, event.get_group_id()
+        session = group_session(umo)
+        if session is None or session.platform_id != platform or not identifier(group) or group == "*":
+            return
+        async with self._admission:
+            if self._outbox is None or self._closed:
+                return
+            try:
+                if not await self._outbox.observe_group(platform, umo, group):
+                    logger.warning("群会话归属表已满，未记录新的会话")
+            except SQLiteError as exc:
+                self._observation_failed = True
+                logger.error("群会话归属写入失败（%s），暂停独立会话匹配，请检查数据库并重载插件", type(exc).__name__)
 
     async def accept_binding(self, challenge: str, token: str) -> bool:
         if not self._challenge or challenge != self._challenge or not identifier(token):
@@ -90,7 +119,7 @@ class HelloBye(Star):
                 if not self._token:
                     await self._bind()
                 await self._outbox.maintain()
-                wanted = {p for p, _, _ in self.rules} | await self._outbox.platforms()
+                wanted = self.rules.platforms | await self._outbox.platforms()
                 live = {r["platform_id"]: r for r in await self.native.list_instances()}
                 for p, sub in list(self._subs.items()):
                     if live.get(p, {}).get("generation") != sub.generation:
@@ -152,20 +181,26 @@ class HelloBye(Star):
             self._wake.set()
         else:
             return
-        message = self.rules.get((platform, group, event))
-        if message:
-            n = Notice(platform, generation, appid, env, event_id, event, group, member, timestamp)
-            async with self._admission:
-                if self._outbox is None or self._subs.get(platform) is not sub:
+        async with self._admission:
+            if self._outbox is None or self._subs.get(platform) is not sub:
+                return
+            observed = None
+            if self.context.get_config()["platform_settings"]["unique_session"]:
+                if self._observation_failed:
                     return
-                try:
-                    state = await self._outbox.enqueue(n, message)
-                except Exception as exc:
-                    logger.error("群通知 %s 未能入库（%s）", n.operation_id, type(exc).__name__)
-                    raise
-            if state == "skipped":
-                logger.info("群通知 %s 超出发送时间窗口，已跳过", n.operation_id)
-            self._wake.set()
+                observed = await self._outbox.observed_groups(platform, self.rules.selections(platform))
+            message = self.rules.message_for(platform, group, event, observed)
+            if message is None:
+                return
+            n = Notice(platform, generation, appid, env, event_id, event, group, member, timestamp)
+            try:
+                state = await self._outbox.enqueue(n, message)
+            except Exception as exc:
+                logger.error("群通知 %s 未能入库（%s）", n.operation_id, type(exc).__name__)
+                raise
+        if state == "skipped":
+            logger.info("群通知 %s 超出发送时间窗口，已跳过", n.operation_id)
+        self._wake.set()
 
     async def _send(self, delivery: Delivery) -> None:
         while True:

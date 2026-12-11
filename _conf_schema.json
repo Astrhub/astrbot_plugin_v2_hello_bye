@@ -5,18 +5,17 @@
   },
   "group_umos": {
     "type": "list", "items": {"type": "string"}, "_special": "umo", "default": [],
-    "description": "选择群会话", "hint": "空列表不启用过滤。非空白名单仅允许匹配群；黑名单仅排除匹配群。"
+    "description": "全局群名单", "hint": "空列表不启用过滤。非空白名单仅允许匹配群；黑名单仅排除匹配群。"
   },
   "rules": {
     "type": "template_list",
-    "description": "按平台实例和群 OpenID 匹配",
+    "description": "为选中的群设置欢迎和告别消息",
     "default": [],
     "templates": {
       "group": {
         "name": "群规则",
         "items": {
-          "platform_id": {"type": "string", "description": "平台实例 ID", "default": ""},
-          "group_openid": {"type": "string", "description": "群 OpenID", "default": ""},
+          "group_umo": {"type": "string", "_special": "umo", "description": "选择 V2 群会话", "default": ""},
           "join_enabled": {"type": "bool", "description": "发送入群欢迎", "default": true},
           "join_format": {"type": "string", "description": "欢迎消息格式", "options": ["text", "markdown"], "default": "markdown"},
           "join_template": {"type": "text", "description": "欢迎模板", "default": "欢迎 $at 加入本群！"},
