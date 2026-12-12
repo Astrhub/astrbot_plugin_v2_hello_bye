@@ -95,6 +95,7 @@ class Delivery:
             outcome = await self._status(ref, op)
         elif job["timestamp"] < time.time() - MAX_AGE:
             await self.outbox.transition(op, "queued", "skipped")
+            logger.info("群通知 %s 超出发送时间窗口，已跳过", op)
             return
         else:
             message = Message(**json.loads(job["snapshot"]))
@@ -109,12 +110,13 @@ class Delivery:
             bot_avatar = await self._avatar(ref, job, "bot_avatar", sizes.get("bot_avatar", 100)) if "bot_avatar" in sizes else ""
             try:
                 body = message.body(member_openid=job["member"], group_openid=job["group_id"], nickname=nickname, group_name=group, member_avatar=member_avatar, bot_avatar=bot_avatar)
-            except ValueError:
+            except ValueError as exc:
                 await self.outbox.transition(op, "queued", "skipped")
-                logger.warning("群通知 %s 渲染无效，已跳过", op)
+                logger.warning("群通知 %s 渲染无效（%s），已跳过", op, exc)
                 return
             if job["timestamp"] < time.time() - MAX_AGE:
                 await self.outbox.transition(op, "queued", "skipped")
+                logger.info("群通知 %s 超出发送时间窗口，已跳过", op)
                 return
             if not await self.outbox.transition(op, "queued", "in_flight"):
                 return
@@ -134,5 +136,7 @@ class Delivery:
                 if http == 408 or isinstance(http, int) and http >= 500 or isinstance(exc, TimeoutError):
                     outcome = "unknown"
         await self.outbox.transition(op, "in_flight", outcome)
-        if outcome != "sent":
+        if outcome == "sent":
+            logger.info("群通知 %s 已发送（平台 %s，群 %s，事件 %s）", op, ref["platform_id"], job["group_id"], job["event"])
+        else:
             logger.warning("群通知 %s 发送状态为 %s，不会补发", op, outcome)

@@ -62,9 +62,11 @@ class HelloBye(Star):
         self._observation_failed = False
 
     async def initialize(self) -> None:
-        if self.enabled:
-            self.context.service.provide((MemberNotices, self))
-            self.context.service.attach(self)
+        if not self.enabled:
+            logger.info("QQ 群迎新送别未启用（enabled=false），跳过服务绑定")
+            return
+        self.context.service.provide((MemberNotices, self))
+        self.context.service.attach(self)
 
     async def on_services_ready(self) -> None:
         async with self._lifecycle:
@@ -77,6 +79,7 @@ class HelloBye(Star):
                 asyncio.create_task(self._watch(), name="hello-bye-subscriptions"),
                 asyncio.create_task(self._send(delivery), name="hello-bye-outbox"),
             ]
+            logger.info("QQ 群迎新送别已就绪，已配置平台数：%d", len(self.rules.platforms))
 
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
     @filter.custom_filter(V2GroupChat)
@@ -128,7 +131,7 @@ class HelloBye(Star):
                     try:
                         await self._subscribe(live[p], p in wanted)
                     except Exception as exc:
-                        logger.warning("群通知订阅更新失败（%s），稍后重试", type(exc).__name__)
+                        logger.warning("平台 %s 群通知订阅更新失败（%s），稍后重试", p, type(exc).__name__)
                 self._wake.set()
             except Exception as exc:
                 logger.error("群通知无法同步平台或队列（%s），稍后重试", type(exc).__name__)
@@ -145,10 +148,13 @@ class HelloBye(Star):
             await self.events.unsubscribe(owned, sub.subscription_id)
             del self._subs[p]
             if wanted:
-                logger.warning("QQ 事件队列出现缺口，正在重新订阅；缺失通知不会回放")
+                logger.warning("平台 %s 的 QQ 事件队列出现缺口，正在重新订阅；缺失通知不会回放", p)
+            else:
+                logger.info("平台 %s 已取消群成员事件订阅", p)
         if wanted:
             sid = await self.events.subscribe(owned, [JOIN, LEAVE], include_recovered=True)
             self._subs[p] = Subscription(ref["generation"], sid, gaps, sub.bot if sub else None)
+            logger.info("平台 %s 已订阅群成员事件", p)
 
     async def on_event(self, notice: dict) -> None:
         ref = notice.get("ref") if isinstance(notice, dict) else None
@@ -212,6 +218,7 @@ class HelloBye(Star):
             await self._wake.wait()
             self._wake.clear()
             for p, sub in list(self._subs.items()):
+                job = None
                 try:
                     job = await self._outbox.next_job(p, sub.generation, sub.bot)
                     if job and self._subs.get(p) is sub:
@@ -219,10 +226,12 @@ class HelloBye(Star):
                         await delivery.process(ref, job)
                         self._wake.set()
                 except Exception as exc:
-                    logger.error("群通知队列处理失败（%s），保留记录", type(exc).__name__)
+                    op = job["op"] if job is not None else "-"
+                    logger.error("平台 %s 群通知 %s 队列处理失败（%s），保留记录", p, op, type(exc).__name__)
 
     async def on_services_lost(self) -> None:
         async with self._lifecycle:
+            active = bool(self._tasks or self._subs or self._outbox is not None)
             token, self._token, self._challenge = self._token, None, None
             for task in self._tasks:
                 task.cancel()
@@ -237,12 +246,14 @@ class HelloBye(Star):
                     try:
                         await events.unsubscribe(ref, sub.subscription_id)
                     except Exception as exc:
-                        logger.warning("群通知订阅未能主动关闭（%s）", type(exc).__name__)
+                        logger.warning("平台 %s 群通知订阅未能主动关闭（%s）", p, type(exc).__name__)
             self._subs.clear()
             async with self._admission:
                 if self._outbox is not None:
                     await self._outbox.close()
                     self._outbox = None
+            if active:
+                logger.info("QQ 群迎新送别已停止事件监听")
 
     async def terminate(self) -> None:
         self._closed = True

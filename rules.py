@@ -189,12 +189,12 @@ class Rules:
         return message
 
 
-def _load_rule(row: object, index: int, enabled: bool) -> GroupRule | None:
+def _load_rule(row: object, index: int, enabled: bool) -> GroupRule:
     if not isinstance(row, dict) or row.get("__template_key", "group") != "group":
         raise ValueError("群规则类型无效")
     session = group_session(row.get("group_umo"))
     if session is None:
-        return None
+        raise ValueError("未选择有效的 V2 群会话")
     strict_images = _flag(row, "strict_images")
 
     messages: dict[str, Message | None] = {}
@@ -226,6 +226,5 @@ def load_rules(config: dict) -> Rules:
         except ValueError as exc:
             logger.warning("第 %d 条群规则：%s，已跳过整条规则", i, exc)
             continue
-        if rule is not None:
-            rules.setdefault(rule.group_umo.platform_id, []).append(rule)
+        rules.setdefault(rule.group_umo.platform_id, []).append(rule)
     return Rules(rules)
