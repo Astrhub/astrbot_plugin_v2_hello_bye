@@ -10,7 +10,9 @@ from astrbot.api.platform import MessageSession, MessageType
 JOIN = "GROUP_MEMBER_ADD"
 LEAVE = "GROUP_MEMBER_REMOVE"
 ID_LIMIT = 512
-VARIABLES = {"at", "nickname", "group_name", "member_openid", "group_openid"}
+VARIABLES = {"at", "nickname", "group_name", "member_openid", "group_openid", "member_avatar", "bot_avatar"}
+AVATAR_SIZES = (0, 100, 140, 640)
+_AVATAR = re.compile(r"\$\{(member_avatar|bot_avatar)(?::(0|100|140|640))?\}|\$(member_avatar|bot_avatar)\b")
 _IMAGE = re.compile(r"!\[[^\[\]\r\n]*\]\(([^\s()<>\\]+)\)")
 _RAW_TAG = re.compile(r"<\s*(?:/?\s*[a-z!@#]|\$)|@everyone\b|\[CQ:at\b", re.I)
 _MD_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+.!|~=-])")
@@ -51,7 +53,8 @@ class Message:
             raise ValueError("消息模板必须是字符串")
         if len(self.template) > 32768 or any(not c.isprintable() and c not in "\n\r\t" for c in self.template):
             raise ValueError("模板过长或含控制字符")
-        template = Template(self.template)
+        source = _AVATAR.sub(lambda m: "$" + (m[1] or m[3]), self.template)
+        template = Template(source)
         names = set(template.get_identifiers())
         if not template.is_valid() or names - VARIABLES:
             raise ValueError("未知或残缺的模板变量；字面美元符请写 $$")
@@ -72,22 +75,43 @@ class Message:
                 if Template(destination[1]).get_identifiers():
                     raise ValueError("链接地址不能包含模板变量")
         _check_size(template.substitute(dict.fromkeys(VARIABLES, "x")))
-
-    def body(self, *, member_openid: str, group_openid: str, nickname: str, group_name: str) -> dict:
+        for match in _AVATAR.finditer(self.template):
+            if self.format != "markdown":
+                raise ValueError("头像变量只适用于 Markdown")
+    def body(self, *, member_openid: str, group_openid: str, nickname: str, group_name: str,
+             member_avatar: str = "", bot_avatar: str = "") -> dict:
         def literal(value: str) -> str:
             text = " ".join(value.split())
             if len(text) > 4096 or any(ord(c) < 32 for c in text):
                 raise ValueError("动态字段过长或含控制字符")
             text = html.escape(text, quote=False).replace("@", "＠")
-            return _MD_SPECIAL.sub(r"\\\1", text) if self.format == "markdown" else text
+            return _MD_SPECIAL.sub(r"\\1", text) if self.format == "markdown" else text
 
-        template = Template(self.template)
-        values = dict(at="\0", member_openid=literal(member_openid), group_openid=literal(group_openid),
-                      nickname=literal(nickname), group_name=literal(group_name))
+        def avatar(url: str, size: int) -> str:
+            _check_image(url)
+            return f"![头像 #{size}px #{size}px]({url})"
+
+        avatars = {"member_avatar": member_avatar, "bot_avatar": bot_avatar}
+        pieces, cursor = [], 0
+        for match in _AVATAR.finditer(self.template):
+            name, size = (match[1], int(match[2] or 100)) if match[1] else (match[3], 100)
+            url = avatars[name]
+            if not url:
+                if self.strict_images:
+                    raise ValueError("头像地址不可用")
+                value = ""
+            else:
+                value = avatar(url, size)
+            pieces.append(self.template[cursor:match.start()])
+            pieces.append(value)
+            cursor = match.end()
+        source = "".join(pieces) + self.template[cursor:]
+        template = Template(source)
+        values = {"at": "\0", "member_openid": literal(member_openid), "group_openid": literal(group_openid),
+                  "nickname": literal(nickname), "group_name": literal(group_name)}
         tag = f'<qqbot-at-user id="{html.escape(member_openid, quote=True)}" />'
-        # Measure expansions before allocating a message with repeated long names.
-        size = len(self.template)
-        for match in template.pattern.finditer(self.template):
+        size = len(source)
+        for match in template.pattern.finditer(source):
             name = match["named"] or match["braced"]
             value = tag if name == "at" else values.get(name, "$")
             size += len(value) - len(match[0])
@@ -101,7 +125,6 @@ class Message:
         if self.format == "text":
             return {"msg_type": 0, "content": text}
         return {"msg_type": 2, "markdown": {"content": text, "force_verify_image_resource": self.strict_images}}
-
 
 def _flag(config: dict, key: str) -> bool:
     value = config.get(key)

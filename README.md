@@ -32,18 +32,20 @@
 | `$nickname` | 入群优先用缓存并按需查资料，退群只读缓存。不可用时分别显示“新成员”“一位成员”。 |
 | `$group_name` | 群名，缓存 5 分钟；查不到时使用“本群”。 |
 | `$member_openid`、`$group_openid` | 本次事件的成员、群 OpenID。 |
+| `$member_avatar`、`${member_avatar:140}` | 当前成员头像。尺寸只能是 `0`、`100`、`140`、`640`，省略时为 `100`。 |
+| `$bot_avatar`、`${bot_avatar:640}` | 当前机器人头像，尺寸规则与成员头像相同。 |
 | `$$` | 字面美元符。可用 `${nickname}` 分隔变量和后续英文。 |
 
 入群 Markdown 示例：
 
 ```markdown
+${member_avatar:140}
 欢迎 $at 加入 **$group_name**！
 ![群指南 #640px #320px](https://example.com/welcome.png)
-```
 
 退群文本示例：`$nickname 离开了$group_name。` 动态字段会转义，字段中的换行会合并；模板自己的换行会保留。渲染后为空、超过 4096 字符或 16 KiB 的消息会跳过，不截断。
 
-图文在同一条 Markdown 中发送。可以填写固定的 HTTP(S) 图片地址（不含凭据或变量），或本机器人有效的 `qqbot-media://image/v1/<token>` 引用。本插件只检查地址格式，不下载、探测或上传图片。公网可达性和转存结果由 QQ 判断；开启 `strict_images` 时转存失败就不发整条消息，关闭时由 QQ 决定展示效果。
+图文和头像都在同一条 Markdown 中发送。固定图片可以填写 HTTP(S) 地址（不含凭据或变量），或本机器人有效的 `qqbot-media://image/v1/<token>` 引用。成员头像由适配器按当前 AppID 和成员 OpenID 直接拼出公网地址，机器人头像使用 `me` 返回的官方地址；插件不下载、探测或上传头像，也不提供群头像变量。
 
 ## 队列与恢复
 

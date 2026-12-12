@@ -10,7 +10,7 @@ from astrbot.api import logger
 from astrbot.api.star import ServiceUnavailableError
 
 from .outbox import MAX_AGE, Outbox
-from .rules import JOIN, Message
+from .rules import _AVATAR, JOIN, Message
 
 
 def _ref_lost(exc: Exception) -> bool:
@@ -24,7 +24,7 @@ class Delivery:
         self.native = native
         self.outbox = outbox
         self.groups: OrderedDict[tuple, tuple[float, str]] = OrderedDict()
-
+        self.bot_avatar = ""
     async def _name(self, ref: dict, job: Row, *, group: bool) -> str:
         group_id = job["group_id"]
         key = ref["platform_id"], ref["generation"], group_id
@@ -57,6 +57,25 @@ class Delivery:
                 self.groups.popitem(last=False)
         return name
 
+
+    async def _avatar(self, ref: dict, job: Row, name: str, size: int) -> str:
+        try:
+            async with asyncio.timeout(5):
+                if name == "member_avatar":
+                    return await self.native.avatar_url(ref, job["member"], size)
+                if self.bot_avatar:
+                    return self.bot_avatar
+                info = await self.native.me(ref)
+                url = info.get("avatar") if isinstance(info, dict) else None
+                if not isinstance(url, str) or not url:
+                    raise ValueError("机器人资料缺少头像")
+                self.bot_avatar = url
+                return url
+        except Exception as exc:
+            if _ref_lost(exc):
+                raise
+            logger.warning("群通知 %s 头像不可用（%s）", job["op"], type(exc).__name__)
+            return ""
     async def _status(self, ref: dict, op: str) -> str:
         try:
             async with asyncio.timeout(10):
@@ -79,11 +98,17 @@ class Delivery:
             return
         else:
             message = Message(**json.loads(job["snapshot"]))
-            names = Template(message.template).get_identifiers()
+            names = set(Template(message.template).get_identifiers()) | {match[1] or match[3] for match in _AVATAR.finditer(message.template)}
             nickname = await self._name(ref, job, group=False) if "nickname" in names else ""
             group = await self._name(ref, job, group=True) if "group_name" in names else ""
+            sizes = {}
+            for match in _AVATAR.finditer(message.template):
+                name = match[1] or match[3]
+                sizes.setdefault(name, int(match[2] or 100) if match[1] else 100)
+            member_avatar = await self._avatar(ref, job, "member_avatar", sizes["member_avatar"]) if "member_avatar" in sizes else ""
+            bot_avatar = await self._avatar(ref, job, "bot_avatar", sizes.get("bot_avatar", 100)) if "bot_avatar" in sizes else ""
             try:
-                body = message.body(member_openid=job["member"], group_openid=job["group_id"], nickname=nickname, group_name=group)
+                body = message.body(member_openid=job["member"], group_openid=job["group_id"], nickname=nickname, group_name=group, member_avatar=member_avatar, bot_avatar=bot_avatar)
             except ValueError:
                 await self.outbox.transition(op, "queued", "skipped")
                 logger.warning("群通知 %s 渲染无效，已跳过", op)
