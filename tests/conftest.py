@@ -79,8 +79,6 @@ def forbid_network(monkeypatch):
 def plugin_config():
     return {
         "enabled": True,
-        "group_list_mode": "whitelist",
-        "group_umos": [],
         "rules": [
             {
                 "__template_key": "group",

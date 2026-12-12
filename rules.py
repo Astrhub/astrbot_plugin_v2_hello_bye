@@ -158,50 +158,9 @@ class GroupRule:
     leave: Message | None
 
 
-def _listed_session_matches(sid: str, group: str) -> bool:
-    if sid == group:
-        return True
-    member = sid.removesuffix("_" + group)
-    return member != sid and member != "*" and identifier(member)
-
-
-@dataclass(frozen=True)
-class GroupList:
-    mode: str
-    sessions: dict[str, set[str]]
-
-    def allows(self, platform: str, group: str, other_groups: set[str]) -> bool:
-        listed = any(
-            _listed_session_matches(sid, group) and not any(_listed_session_matches(sid, other) for other in other_groups)
-            for sid in self.sessions.get(platform, ())
-        )
-        return listed if self.mode == "whitelist" else not listed
-
-
-def _load_group_list(config: dict) -> GroupList | None:
-    mode = config.get("group_list_mode", "whitelist")
-    if mode not in ("whitelist", "blacklist"):
-        raise ValueError("group_list_mode 必须是 whitelist 或 blacklist")
-    umos = config.get("group_umos", [])
-    if not isinstance(umos, list) or len(umos) > 256:
-        raise ValueError("group_umos 必须是列表，且不超过 256 项")
-    if not umos:
-        return None
-
-    listed: dict[str, set[str]] = {}
-    for i, umo in enumerate(umos, 1):
-        if not isinstance(umo, str):
-            raise ValueError(f"group_umos 第 {i} 项必须是字符串")
-        session = group_session(umo)
-        if session:
-            listed.setdefault(session.platform_id, set()).add(session.session_id)
-    return GroupList(mode, listed)
-
-
 @dataclass(frozen=True)
 class Rules:
     by_platform: dict[str, list[GroupRule]]
-    group_list: GroupList | None
 
     @property
     def platforms(self) -> set[str]:
@@ -214,14 +173,11 @@ class Rules:
         if event not in (JOIN, LEAVE) or group == "*":
             return None
         message = None
-        other_groups = set()
         for row in self.by_platform.get(platform, ()):
             session = row.group_umo
             # None selects ordinary sessions; an empty index in isolated mode must match nothing.
             target = session.session_id if observed is None else observed.get(str(session))
             if target != group:
-                if self.group_list and identifier(target):
-                    other_groups.add(target)
                 continue
             candidate = row.join if event == JOIN else row.leave
             if candidate is None:
@@ -230,8 +186,6 @@ class Rules:
                 logger.warning("平台 %s 群 %s 的 %s 事件匹配多条规则，已跳过", platform, group, event)
                 return None
             message = candidate
-        if message and self.group_list and not self.group_list.allows(platform, group, other_groups):
-            return None
         return message
 
 
@@ -274,4 +228,4 @@ def load_rules(config: dict) -> Rules:
             continue
         if rule is not None:
             rules.setdefault(rule.group_umo.platform_id, []).append(rule)
-    return Rules(rules, _load_group_list(config))
+    return Rules(rules)

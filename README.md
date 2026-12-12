@@ -19,7 +19,6 @@
 - 入群欢迎与退群告别：监听 QQ 群成员加入和退出事件，自动向对应群发送通知。
 - 按群独立配置：为不同群单独设置欢迎和告别的开关、消息格式（纯文本 / Markdown）及模板。
 - 模板变量与图文：支持提及新成员、成员昵称、群名称、成员/机器人头像和 Markdown 内联图片。
-- 群名单过滤：支持可选的全局白名单或黑名单，对已配置规则的群做统一筛选。
 
 ## 安装
 
@@ -44,13 +43,9 @@ https://github.com/Astrhub/astrbot_plugin_v2_hello_bye
 | 配置项 | 类型 | 默认值 | 说明 |
 | --- | --- | ---: | --- |
 | `enabled` | bool | `false` | 插件总开关；配好规则后开启并重载生效 |
-| `group_list_mode` | string | `whitelist` | 全局群名单模式，可选 `whitelist` 或 `blacklist` |
-| `group_umos` | list | `[]` | 全局群名单，仅筛选已配置规则的群 |
 | `rules` | list | `[]` | 群规则列表，为指定群配置欢迎与告别内容 |
 
 在 `rules` 中添加群规则，选择目标 V2 群会话（`group_umo`），再分别设置入群欢迎与退群告别的开关、格式（`text` 或 `markdown`）和模板；`strict_images` 默认开启，开启后图片转存失败或头像不可用时会放弃发送该条 Markdown。
-
-`group_umos` 不会自动创建规则：留空时不过滤；非空时，`whitelist`（默认）仅允许命中的群（无有效群时全部拦截），`blacklist` 仅排除命中的群。
 
 ## 模板
 
