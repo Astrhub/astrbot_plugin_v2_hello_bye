@@ -42,6 +42,7 @@
 ${member_avatar:140}
 欢迎 $at 加入 **$group_name**！
 ![群指南 #640px #320px](https://example.com/welcome.png)
+```
 
 退群文本示例：`$nickname 离开了$group_name。` 动态字段会转义，字段中的换行会合并；模板自己的换行会保留。渲染后为空、超过 4096 字符或 16 KiB 的消息会跳过，不截断。
 
