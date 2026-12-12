@@ -173,14 +173,18 @@ class HelloBye(Star):
         group, member, timestamp = data.get("group_openid"), data.get("member_openid"), data.get("timestamp")
         if not identifier(group) or not identifier(member) or type(timestamp) is not int or not 0 <= timestamp < 2**63:
             return
-        if ctx.get("recovered") is True:
-            # Recovered context may use the current generation when the inbox has no original generation.
-            generation = ""
-        elif ctx.get("recovered") is False and generation == sub.generation:
-            sub.bot = (appid, env)
-            self._wake.set()
+        recovered = ctx.get("recovered")
+        if recovered is False and generation == sub.generation:
+            confirmed = True
+        elif recovered is True:
+            # Legacy inbox rows lack both transport and received_generation, so CoreConsumer's
+            # fallback to the live generation only proves ownership when a transport was recorded.
+            confirmed = generation == sub.generation and ctx.get("transport") in ("websocket", "webhook")
         else:
             return
+        if confirmed:
+            sub.bot = (appid, env)
+            self._wake.set()
         async with self._admission:
             if self._outbox is None or self._subs.get(platform) is not sub:
                 return
@@ -194,12 +198,13 @@ class HelloBye(Star):
                 return
             n = Notice(platform, generation, appid, env, event_id, event, group, member, timestamp)
             try:
-                state = await self._outbox.enqueue(n, message)
+                state = await self._outbox.enqueue(n, message, confirmed=confirmed)
             except Exception as exc:
                 logger.error("群通知 %s 未能入库（%s）", n.operation_id, type(exc).__name__)
                 raise
         if state == "skipped":
-            logger.info("群通知 %s 超出发送时间窗口，已跳过", n.operation_id)
+            reason = "超出发送时间窗口" if confirmed else "无法确认当前代次归属"
+            logger.info("群通知 %s %s，已跳过", n.operation_id, reason)
         self._wake.set()
 
     async def _send(self, delivery: Delivery) -> None:

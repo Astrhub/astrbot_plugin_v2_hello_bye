@@ -92,9 +92,9 @@ class Outbox:
         """, (platform, int(time.time()) - SESSION_RETENTION, *umos))
         return dict(rows)
 
-    async def enqueue(self, n: Notice, message: Message) -> str:
+    async def enqueue(self, n: Notice, message: Message, *, confirmed: bool) -> str:
         now = int(time.time())
-        state = "queued" if now - MAX_AGE <= n.timestamp <= now + 60 else "skipped"
+        state = "queued" if confirmed and now - MAX_AGE <= n.timestamp <= now + 60 else "skipped"
         # Both capacity checks and the unique key apply to the same atomic insert.
         rows = await self.db.execute_fetchall("""
             INSERT INTO outbox SELECT ?,?,?,?,?,?,?,?,?,?,?,?
@@ -113,6 +113,11 @@ class Outbox:
     async def maintain(self) -> None:
         now = int(time.time())
         await self.db.execute("DELETE FROM session_groups WHERE updated < ?", (now - SESSION_RETENTION,))
+        # Unattributed rows and queued notices left behind by an old generation must not stay queued.
+        await self.db.execute("""
+            UPDATE outbox SET state='skipped'
+            WHERE state='queued' AND (generation='' OR timestamp < ?)
+        """, (now - MAX_AGE,))
         await self.db.execute("""
             DELETE FROM outbox WHERE created < ? AND state IN ('sent','rejected','not_sent','skipped')
         """, (now - RETENTION,))
@@ -123,13 +128,16 @@ class Outbox:
         )}
 
     async def next_job(self, platform: str, generation: str, bot: tuple[str, str] | None) -> Row | None:
-        # A queued event's original generation is itself evidence when the live reference still matches it.
+        # Only the owning generation may send a queued notice; older in-flight writes are status-checked.
         appid, env = bot or (None, None)
         rows = await self.db.execute_fetchall("""
-            SELECT * FROM outbox WHERE platform=? AND state IN ('in_flight','queued')
-            AND ((? IS NULL AND generation=?) OR (appid=? AND environment=?))
+            SELECT * FROM outbox WHERE platform=?
+            AND (
+                (state='queued' AND generation=? AND (? IS NULL OR (appid=? AND environment=?)))
+                OR (state='in_flight' AND (generation=? OR (appid=? AND environment=?)))
+            )
             ORDER BY rowid LIMIT 1
-        """, (platform, appid, generation, appid, env))
+        """, (platform, generation, appid, appid, env, generation, appid, env))
         return rows[0] if rows else None
 
     async def transition(self, op: str, previous: str, state: str) -> bool:
