@@ -1,0 +1,180 @@
+name: Release
+
+# master 上 metadata.yaml 的 version 变化时触发：校验版本与发布状态，复用 tests.yml
+# 运行前置检查，通过后才打包插件 ZIP、创建标签并发布 GitHub Release；任一步失败即中止。
+# 版本未变化不进发版；Release 已带 ZIP 时跳过；Release 存在但缺 ZIP 时只补传附件。
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - "metadata.yaml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# 按提交串行。不用 release-${{ github.ref }}：GitHub 每个并发组只保留一个等待中的运行，
+# 按 ref 分组时连续两次版本变更会让前一个版本的发版被顶掉。
+concurrency:
+  group: release-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: 校验版本与发布状态
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      action: ${{ steps.ver.outputs.action }}
+      ref: ${{ steps.ver.outputs.ref }}
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 2
+
+      - name: 读取版本、判定发布动作并确定目标引用
+        id: ver
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          emit() {
+            {
+              echo "tag=${TAG}"
+              echo "action=$1"
+              echo "ref=${REF}"
+            } >> "$GITHUB_OUTPUT"
+          }
+
+          # 手动触发可以选中任意分支或标签，只有 master 才代表已合入的代码。
+          [ "${GITHUB_REF_NAME}" = "master" ] \
+            || fail "自动发版只允许在 master 上执行，当前 ref 为 ${GITHUB_REF_NAME}。"
+
+          read_version() {
+            awk -F': *' '$1 == "version" { gsub(/["'\''[:space:]]/, "", $2); print $2; exit }'
+          }
+          TAG=$(read_version < metadata.yaml)
+          SEMVER='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          [[ "$TAG" =~ $SEMVER ]] \
+            || fail "metadata.yaml 中的 version 不是合法的语义化版本（v主版本.次版本.修订）：${TAG:-<空>}"
+          ZIP_NAME="astrbot_plugin_v2_hello_bye-${TAG}.zip"
+
+          # 版本号没变说明这次只改了其他元数据字段，不自动发版；手动触发视为显式发版。
+          if [ "$EVENT" != "workflow_dispatch" ]; then
+            PREV_TAG=$(git show "${GITHUB_SHA}^:metadata.yaml" 2>/dev/null | read_version || true)
+            if [ "$PREV_TAG" = "$TAG" ]; then
+              echo "版本未变化（仍为 ${TAG}），跳过自动发版。"
+              REF="${GITHUB_SHA}"
+              emit skip
+              exit 0
+            fi
+          fi
+
+          # 标签已存在时按标签内容出包，否则按本次提交出包。
+          if git ls-remote --exit-code origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            REF="refs/tags/${TAG}"
+          else
+            REF="${GITHUB_SHA}"
+          fi
+
+          # 只有 404 表示"尚未发布"，鉴权、限流、服务异常等失败必须中止，不能当成未发布继续。
+          set +e
+          gh api "repos/${REPO}/releases/tags/${TAG}" --jq '.assets[].name' > assets.txt 2> release.err
+          STATUS=$?
+          set -e
+          if [ "$STATUS" -eq 0 ]; then
+            if grep -qxF "$ZIP_NAME" assets.txt; then
+              echo "Release ${TAG} 已带 ${ZIP_NAME}，跳过自动发版。"
+              emit skip
+              exit 0
+            fi
+            echo "Release ${TAG} 缺少 ${ZIP_NAME}，只补传该附件。"
+            emit repair
+            exit 0
+          fi
+          if ! grep -q 'HTTP 404' release.err; then
+            cat release.err >&2
+            fail "查询 Release ${TAG} 失败，未进入打包发布。"
+          fi
+          emit create
+
+  ci:
+    name: 运行前置检查与测试
+    needs: prepare
+    if: needs.prepare.outputs.action != 'skip'
+    uses: ./.github/workflows/tests.yml
+    with:
+      ref: ${{ needs.prepare.outputs.ref }}
+
+  release:
+    name: 打包、打标签并发布
+    needs:
+      - prepare
+      - ci
+    if: needs.prepare.outputs.action != 'skip'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # 目标引用由 prepare 决定：标签已存在时从标签出包，否则从本次提交出包。
+      - name: 检出仓库
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - name: 打包插件 ZIP
+        run: |
+          STAGE=astrbot_plugin_v2_hello_bye
+          ZIP="${STAGE}-${{ needs.prepare.outputs.tag }}.zip"
+          python3 scripts/package-plugin.py "$ZIP"
+          test -s "$ZIP"
+          unzip -Z1 "$ZIP" > entries.txt
+          for required in main.py delivery.py outbox.py rules.py service_protocol.py metadata.yaml _conf_schema.json README.md LICENSE; do
+            grep -qx "${STAGE}/${required}" entries.txt || {
+              echo "::error::打包缺少 ${required}"
+              exit 1
+            }
+          done
+
+      - name: 创建并推送版本标签
+        run: |
+          TAG="${{ needs.prepare.outputs.tag }}"
+          TARGET_SHA=$(git rev-parse HEAD)
+          REMOTE_SHA=$(git ls-remote origin "refs/tags/${TAG}^{}" "refs/tags/${TAG}" | awk 'NR==1 { first=$1 } /\^\{\}$/ { peeled=$1 } END { print (peeled != "" ? peeled : first) }')
+          if [ -z "$REMOTE_SHA" ]; then
+            git tag "${TAG}" "${TARGET_SHA}"
+            git push origin "refs/tags/${TAG}"
+          elif [ "$REMOTE_SHA" != "$TARGET_SHA" ]; then
+            echo "::error::远程标签 ${TAG} 已存在且指向 ${REMOTE_SHA}，与出包提交 ${TARGET_SHA} 不一致"
+            exit 1
+          else
+            echo "标签 ${TAG} 已指向出包提交 ${TARGET_SHA}，继续发布。"
+          fi
+
+      - name: 发布 GitHub Release
+        if: needs.prepare.outputs.action == 'create'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          STAGE=astrbot_plugin_v2_hello_bye
+          TAG="${{ needs.prepare.outputs.tag }}"
+          gh release create "$TAG" "${STAGE}-${TAG}.zip" \
+            --title "$TAG" \
+            --generate-notes \
+            --verify-tag
+
+      - name: 补传缺失的发布附件
+        if: needs.prepare.outputs.action == 'repair'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          STAGE=astrbot_plugin_v2_hello_bye
+          TAG="${{ needs.prepare.outputs.tag }}"
+          gh release upload "$TAG" "${STAGE}-${TAG}.zip" --clobber
+          gh release view "$TAG" --json assets \
+            --jq '.assets[].name' | grep -qxF "${STAGE}-${TAG}.zip"

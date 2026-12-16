@@ -1,0 +1,49 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_call:
+    inputs:
+      ref:
+        description: 要检出的提交或标签，留空则使用触发事件的默认引用
+        type: string
+        required: false
+        default: ""
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plugin-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/checkout@v4
+        with:
+          repository: AstrBotDevs/AstrBot
+          ref: a5fc0afea9277c586f21d366b618a239c438451d
+          path: .host-source
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.11.25'
+      - name: Install host test dependencies (no project build hooks)
+        working-directory: .host-source
+        run: uv sync --group dev --no-install-project --python /usr/bin/python3.12
+      - name: Run plugin tests
+        env:
+          ASTRBOT_ROOT: ${{ github.workspace }}/.test-root
+          TESTING: "true"
+          ASTRBOT_TEST_MODE: "true"
+          PYTHONPATH: ${{ github.workspace }}/.host-source
+        run: |
+          mkdir -p "$ASTRBOT_ROOT"
+          .host-source/.venv/bin/python -m pytest tests -q -p no:cacheprovider -o asyncio_mode=auto
